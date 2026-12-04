@@ -1,8 +1,47 @@
+from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
 from xml.etree import ElementTree as ET
 from decimal import getcontext
+
+
+def extract_coords(root: ET.Element) -> list[list[float]]:
+    x_val: list[int] = []
+    y_val: list[int] = []
+    z_val: list[int] = []
+    min_values: list[int] = [0, 0, 0]
+
+    for geo_point in root.iter("GEO_POINT"):
+        x = int(geo_point.attrib["x"])
+        y = int(geo_point.attrib["y"])
+        z = int(geo_point.attrib["z"])
+
+        x_val.append(x)
+        y_val.append(y)
+        z_val.append(z)
+
+        if x < min_values[0]:
+            min_values[0] = x
+        if y < min_values[1]:
+            min_values[1] = y
+        if z < min_values[2]:
+            min_values[2] = z
+
+    offset_x = min(0, min_values[0])
+    offset_y = min(0, min_values[1])
+    offset_z = min(0, min_values[2])
+
+    return_values: list[list[float]] = []
+    for x, y, z in zip(x_val, y_val, z_val):
+        return_values.append([
+            float(x - offset_x),
+            float(y - offset_y),
+            float(z - offset_z),
+        ])
+
+    return return_values
+
 
 def checkFileSize(filepath: os.PathLike[str] | str, MAX_FILE_SIZE_BYTES: int) ->int:
     path = Path(filepath)
@@ -15,7 +54,8 @@ def checkFileSize(filepath: os.PathLike[str] | str, MAX_FILE_SIZE_BYTES: int) ->
         )
     return file_size
 
-def processFile(root: ET.Element[str]): ####TODO: create returned list [feedlength, angleXY, OrientationXY, angleXZ, OrientationXZ] test it against inverted and different orientation -> is this even the newest version or old abandonded?
+####TODO: create returned list [feedlength, angleXY, OrientationXY, angleXZ, OrientationXZ] test it against inverted and different orientation -> is this even the newest version or old abandonded?
+def processFile(root: ET.Element): 
     print("this is bullshit and the x y and z values")
 
     # for child in root[1][0][2][0][0]:
