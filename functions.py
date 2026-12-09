@@ -2,9 +2,199 @@ from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
+from typing import TextIO
 from xml.etree import ElementTree as ET
 from decimal import getcontext
 
+def dot(a, b):
+    return sum(a[i] * b[i] for i in range(3))
+
+
+def cross(a, b):
+    return [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0]
+    ]
+
+
+def length(v):
+    return math.sqrt(dot(v, v))
+
+
+def normalize(v):
+    l = length(v)
+
+    if l < 1e-9:
+        raise ValueError("Zero-length vector")
+
+    return [x / l for x in v]
+
+
+def rotate_vector(v, axis, angle):
+    """Rodrigues rotation formula. Angle in radians."""
+
+    c = math.cos(angle)
+    s = math.sin(angle)
+
+    axv = cross(axis, v)
+    d = dot(axis, v)
+
+    return [
+        v[i] * c + axv[i] * s + axis[i] * d * (1 - c)
+        for i in range(3)
+    ]
+
+
+def write_motor_command(axis: str, value: float, file: TextIO ):
+    """
+    Write motor commands to a file.
+
+    """
+    motor_name : str = ""
+    speed : int = 0
+    acceleration : int = 0
+
+    match axis:    
+        case "x":
+            # Bending
+            motor_name = "stepper_x"
+            acceleration = 75       # 75: pretty good
+            speed = 50              # 50: pretty good
+            
+        case "y":
+            # Rotation
+            motor_name = "stepper_y"
+            acceleration = 50
+            speed = 150
+        case "z":
+            # Open/Close
+            motor_name = "stepper_z"
+            acceleration = 50   # 75: pretty quick
+            speed = 4           # 5: pretty quick
+        case "feed":
+            # Feed
+            motor_name = "wire_feed"    
+            acceleration = 50
+            speed = 100
+
+    file.write(f"MANUAL_STEPPER STEPPER={motor_name} MOVE={value} SPEED={speed} ACCEL={acceleration}\n")
+
+
+def get_bending_sequence(geo_coords):
+
+    if len(geo_coords) < 3:
+        return []
+
+    # Initial wire orientation:
+    # Feed direction +X, bending direction +Y
+    bend_direction = [0.0, 1.0, 0.0]
+
+    # The first wire segment must point along +X
+    initial_direction = normalize([
+        geo_coords[1][i] - geo_coords[0][i]
+        for i in range(3)
+    ])
+
+    if length(cross(initial_direction, [1, 0, 0])) > 1e-6:
+        raise ValueError(
+            "First wire segment must follow the +X feed direction"
+        )
+
+    bending_sequence = []
+
+    for idx in range(len(geo_coords) - 2):
+
+        p1 = geo_coords[idx]
+        p2 = geo_coords[idx + 1]
+        p3 = geo_coords[idx + 2]
+
+        # Incoming and outgoing directions
+        a = normalize([
+            p2[i] - p1[i] for i in range(3)
+        ])
+
+        b = normalize([
+            p3[i] - p2[i] for i in range(3)
+        ])
+
+        # Calculate actual spatial bend angle
+        axb = cross(a, b)
+        cross_length = length(axb)
+        d = dot(a, b)
+
+        bend_angle = math.atan2(cross_length, d)
+
+        # Straight continuation: no bending necessary
+        if cross_length < 1e-9 and d > 0:
+            bending_sequence.append({
+                "rotation": 0.0,
+                "bend_angle": 0.0
+            })
+            continue
+
+        # A 180-degree reversal has no uniquely defined bend plane
+        if cross_length < 1e-9 and d < 0:
+            raise ValueError(
+                f"180-degree reversal at point {idx + 1}: "
+                "bend plane is ambiguous"
+            )
+
+        # Desired bending direction perpendicular to incoming wire
+        desired_direction = [
+            b[i] - d * a[i]
+            for i in range(3)
+        ]
+
+        desired_direction = normalize(desired_direction)
+
+        # Remove numerical drift from current bending direction
+        current_direction = [
+            bend_direction[i] - dot(bend_direction, a) * a[i]
+            for i in range(3)
+        ]
+
+        current_direction = normalize(current_direction)
+
+        # Calculate signed wire rotation
+        rotation_cross = dot(
+            a,
+            cross(current_direction, desired_direction)
+        )
+
+        rotation_dot = dot(
+            current_direction,
+            desired_direction
+        )
+
+        rotation_angle = math.atan2(
+            rotation_cross,
+            rotation_dot
+        )
+
+        # Align bending direction with desired direction
+        aligned_direction = rotate_vector(
+            current_direction,
+            a,
+            rotation_angle
+        )
+
+        # Actual spatial bending axis
+        bending_axis = normalize(cross(a, b))
+
+        # Transport local bending direction through the bend
+        bend_direction = rotate_vector(
+            aligned_direction,
+            bending_axis,
+            bend_angle
+        )
+
+        bending_sequence.append({
+            "rotation": math.degrees(rotation_angle),
+            "bend_angle": math.degrees(bend_angle)
+        })
+
+    return bending_sequence
 
 def extract_coords(root: ET.Element) -> list[list[float]]:
     x_val: list[int] = []
@@ -41,6 +231,37 @@ def extract_coords(root: ET.Element) -> list[list[float]]:
         ])
 
     return return_values
+
+def calc_feed_length(geo_coords: list[list[float]]) -> list[float]:
+    geo_distances: list[list[float]] = []
+    feed_length: list[float] = []
+
+    for idx_row, row in enumerate(geo_coords):
+        if row == geo_coords[-1]:
+            break
+        geo_distances.append([])
+        for idx_col, value in enumerate(row):
+            geo_distances[idx_row].append(geo_coords[idx_row+1][idx_col] - geo_coords[idx_row][idx_col])
+
+    for idx_row, row in enumerate(geo_distances):
+        feed_length.append(math.sqrt(sum(value ** 2 for value in row)))
+    return feed_length
+
+def get_turn_direction(p1, p2, p3):
+    ax = p2[0] - p1[0]
+    ay = p2[1] - p1[1]
+
+    bx = p3[0] - p2[0]
+    by = p3[1] - p2[1]
+
+    determinant = ax * by - ay * bx
+
+    if determinant > 0:
+        return "counterclockwise"
+    elif determinant < 0:
+        return "clockwise"
+    else:
+        return "straight"
 
 
 def checkFileSize(filepath: os.PathLike[str] | str, MAX_FILE_SIZE_BYTES: int) ->int:

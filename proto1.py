@@ -1,15 +1,17 @@
 import math
+from os import path
+from pathlib import Path
 from xml.etree import ElementTree as ET
 from decimal import getcontext
-from functions import checkFileSize, extract_coords
+from functions import calc_feed_length, checkFileSize, extract_coords, get_bending_sequence, get_turn_direction, write_motor_command, write_motor_command
 # import RPi.GPIO as GPIO
 
 getcontext().prec = 6
 
 MAX_FILE_SIZE_BYTES = 500 * 1024 * 1024  # 500 MiB
-#xml_filepath = '2026geo/Rectangle5cm_XY-Plane_allplan_4Points.xml'
-#xml_filepath = '2026geo/Rectangle5cm_XY-Plane_inverted_allplan_4Points.xml'
-xml_filepath = '2026geo/XYZ_1_Quader5cm_Knick_5Points.xml'
+#xml_filepath = "2026geo/Rectangle5cm_XY-Plane_allplan_4Points.xml"
+#xml_filepath = "2026geo/Rectangle5cm_XY-Plane_inverted_allplan_4Points.xml"
+xml_filepath = "2026geo/XYZ_1_Quader5cm_Knick_5Points.xml"
 
 try:
     filesize = checkFileSize(xml_filepath, MAX_FILE_SIZE_BYTES)
@@ -28,23 +30,97 @@ geo_coords = extract_coords(root)
 for row in geo_coords:
     print(row)
 
-geo_distances: list[list[float]] = []
-feed_length = []
-
-for idx_row, row in enumerate(geo_coords):
-    if row == geo_coords[-1]:
-        break
-    geo_distances.append([])
-    for idx_col, value in enumerate(row):
-        geo_distances[idx_row].append(geo_coords[idx_row+1][idx_col] - geo_coords[idx_row][idx_col])
-
-for idx_row, row in enumerate(geo_distances):
-    feed_length.append(math.sqrt(sum(value ** 2 for value in row)))
+#geo_distances: list[list[float]] = []
+feed_length = calc_feed_length(geo_coords)
+angles : list[list[float]] = []
+orientations : list[list[str]] = []
 
 
-print("this is bullshit and the x y and z values", geo_coords)
-print("here come da feed length", feed_length)
+for idx, row in enumerate(geo_coords):
+    if idx + 2 < len(geo_coords):
+        xy_turn_direction = get_turn_direction(row, geo_coords[idx + 1], geo_coords[idx + 2])
+        yz_turn_direction = get_turn_direction([row[1], row[2]], geo_coords[idx + 1][1:], geo_coords[idx + 2][1:])
+        orientations.append([xy_turn_direction, yz_turn_direction])
 
+
+#calculate_lenght
+for idx, row in enumerate(geo_coords):
+    if idx + 2 < len(geo_coords):
+        lengthxy_1 = math.sqrt(((geo_coords[idx + 1][0] - row[0]) ** 2 + (geo_coords[idx + 1][1] - row[1]) ** 2))
+        lengthxy_2 = math.sqrt(((geo_coords[idx + 2][0] - geo_coords[idx + 1][0]) ** 2 + (geo_coords[idx + 2][1] - geo_coords[idx + 1][1]) ** 2))
+        hypotxy_3  = math.sqrt(((geo_coords[idx + 2][0] - row[0])** 2 + (geo_coords[idx + 2][1] - row[1]) ** 2))
+        lengthyz_1 = math.sqrt(((geo_coords[idx + 1][1] - row[1]) ** 2 + (geo_coords[idx + 1][2] - row[2]) ** 2))
+        lengthyz_2 = math.sqrt(((geo_coords[idx + 2][1] - geo_coords[idx + 1][1]) ** 2 + (geo_coords[idx + 2][2] - geo_coords[idx + 1][2]) ** 2))
+        hypotyz_3   = math.sqrt(((geo_coords[idx + 2][1] - row[1]) ** 2 + (geo_coords[idx + 2][2] - row[2]) ** 2))
+        if lengthxy_1 == 0 or lengthxy_2 == 0:
+            xy_angle = 0
+        else: 
+            xy_angle = math.degrees(math.acos((hypotxy_3 ** 2 - lengthxy_1 ** 2 - lengthxy_2 ** 2) / (-2 * lengthxy_1 * lengthxy_2)))
+        if lengthyz_1 == 0 or lengthyz_2 == 0:
+            xz_angle = 0
+        else:
+            xz_angle = math.degrees(math.acos((hypotyz_3 ** 2 - lengthyz_1 ** 2 - lengthyz_2 ** 2) / (-2 * lengthyz_1 * lengthyz_2)))
+        angles.append([xy_angle, xz_angle])
+
+result = get_bending_sequence(geo_coords)
+
+
+print("Coordinates:", geo_coords)
+print("Feed Length:", feed_length)
+print("Orientations:", orientations)
+print("Angles:", angles)
+print("\n")
+for i, bend in enumerate(result):
+    print(f"Biegung {i + 1}: {bend}")
+
+
+#Assure initial state of machine - open z axis (4mm), level bending, rotated cable backwards
+z_axis_toggle = True
+
+with open(Path(xml_filepath).stem + "_bending.gcode", "w") as f:
+    f.write   ("MANUAL_STEPPER STEPPER=stepper_x ENABLE=1\n\
+MANUAL_STEPPER STEPPER=stepper_y ENABLE=1\n\
+MANUAL_STEPPER STEPPER=stepper_z ENABLE=1\n\
+MANUAL_STEPPER STEPPER=wire_feed ENABLE=1\n\
+MANUAL_STEPPER STEPPER=stepper_x SET_POSITION=0\n\
+MANUAL_STEPPER STEPPER=stepper_y SET_POSITION=0\n\
+MANUAL_STEPPER STEPPER=stepper_z SET_POSITION=0\n\
+MANUAL_STEPPER STEPPER=wire_feed SET_POSITION=0\n")
+    for i, bend in enumerate(feed_length):
+        #feed
+        write_motor_command("feed", bend, f)
+        #close (z axis positive)
+        if z_axis_toggle:
+            write_motor_command("z", 4, f)
+            z_axis_toggle = False
+        if i >= len(result):
+            break
+        if i != 0:
+            if abs(result[i]["rotation"]) > 180:
+                f.write(f"ERROR ERROR Rotation angle of bend {i} is <-180/>180 degrees and would destroy the machine.")
+                f.close()
+                raise ValueError(f"Rotation angle of bend {i} is <-180/>180 degrees and would destroy the machine.")
+            write_motor_command("y", result[i]["rotation"], f)
+        write_motor_command("x", result[i]["bend_angle"], f)
+        if result[i]["bend_angle"] > 5:
+            #open (z axis negative)
+            write_motor_command("z", 0, f)
+            z_axis_toggle = True
+            #unbend with open
+            write_motor_command("x", 0, f)
+        else: 
+            write_motor_command("x", 0, f)
+    write_motor_command("z", 0, f)
+    write_motor_command("y", 0, f)
+    write_motor_command("feed", 15, f)
+        
+
+
+#close
+#rotate
+#bend
+#open
+#unbend
 
 
 #xy_phi = []
